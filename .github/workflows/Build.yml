@@ -30,11 +30,20 @@ jobs:
                   applicationId = "com.clearplay.app"
                   minSdk = 30
                   targetSdk = 36
-                  versionCode = 1
-                  versionName = "0.1"
+                  versionCode = 4
+                  versionName = "0.4"
+              }
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = rootProject.file("signing.keystore")
+                      storePassword = "android"
+                      keyAlias = "clearplay"
+                      keyPassword = "android"
+                  }
               }
           }
           dependencies {
+              implementation("androidx.media3:media3-effect:1.11.2")
               implementation("androidx.media3:media3-exoplayer:1.11.2")
               implementation("androidx.media3:media3-ui:1.11.2")
           }
@@ -59,6 +68,7 @@ jobs:
           package com.clearplay.app
 
           import android.app.Activity
+          import android.content.Context
           import android.content.Intent
           import android.net.Uri
           import android.os.Bundle
@@ -69,17 +79,25 @@ jobs:
           import android.view.WindowManager
           import android.widget.Button
           import android.widget.FrameLayout
+          import android.widget.LinearLayout
           import android.widget.Toast
           import androidx.media3.common.MediaItem
           import androidx.media3.common.PlaybackException
           import androidx.media3.common.Player
+          import androidx.media3.common.audio.AudioProcessor
+          import androidx.media3.exoplayer.DefaultRenderersFactory
           import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.audio.AudioSink
+          import androidx.media3.exoplayer.audio.DefaultAudioSink
           import androidx.media3.ui.PlayerView
 
           class MainActivity : Activity() {
               private lateinit var view: PlayerView
               private var player: ExoPlayer? = null
               private var uri: Uri? = null
+              private var safe = false
+              private var mode = 0
+              private var profile = 0
               private val prefs by lazy { getSharedPreferences("resume", MODE_PRIVATE) }
 
               override fun onCreate(state: Bundle?) {
@@ -87,29 +105,83 @@ jobs:
                   window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                   view = PlayerView(this)
                   view.setShowSubtitleButton(true)
+
                   val open = Button(this)
-                  open.text = "Open video"
+                  open.text = "Open"
                   open.setOnClickListener { pick() }
+
+                  val filter = Button(this)
+                  filter.text = "Filter: On"
+                  filter.setOnClickListener {
+                      mode = (mode + 1) % 3
+                      CleanEffect.split = floatArrayOf(0f, 0.5f, 1.1f)[mode]
+                      filter.text = "Filter: " + arrayOf("On", "Half", "Off")[mode]
+                      refreshPaused()
+                  }
+
+                  val profBtn = Button(this)
+                  profBtn.text = "Mode: Cinema"
+                  profBtn.setOnClickListener {
+                      profile = (profile + 1) % 3
+                      CleanEffect.profile = profile
+                      profBtn.text = "Mode: " + arrayOf("Cinema", "Crisp", "Dark+")[profile]
+                      refreshPaused()
+                  }
+
+                  val sound = Button(this)
+                  sound.text = if (VoiceProcessor.on) "Sound: On" else "Sound: Off"
+                  sound.setOnClickListener {
+                      VoiceProcessor.on = !VoiceProcessor.on
+                      sound.text = if (VoiceProcessor.on) "Sound: On" else "Sound: Off"
+                  }
+
+                  val bar = LinearLayout(this)
+                  bar.addView(open)
+                  bar.addView(filter)
+                  bar.addView(profBtn)
+                  bar.addView(sound)
+
                   val root = FrameLayout(this)
                   root.addView(view)
                   val place = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
-                  place.setMargins(48, 48, 0, 0)
-                  root.addView(open, place)
+                  place.setMargins(36, 36, 0, 0)
+                  root.addView(bar, place)
                   view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener {
-                      open.visibility =
+                      bar.visibility =
                           if (it == View.VISIBLE || player?.isPlaying != true) View.VISIBLE else View.GONE
                   })
                   setContentView(root)
                   uri = state?.getString("uri")?.let(Uri::parse)
               }
 
+              private fun refreshPaused() {
+                  player?.let { if (!it.isPlaying) it.seekTo(it.currentPosition) }
+              }
+
               override fun onStart() {
                   super.onStart()
-                  val p = ExoPlayer.Builder(this).build()
+                  start()
+              }
+
+              private fun start() {
+                  val renderers = object : DefaultRenderersFactory(this) {
+                      override fun buildAudioSink(
+                          context: Context,
+                          enableFloatOutput: Boolean,
+                          enableAudioTrackPlaybackParams: Boolean
+                      ): AudioSink = DefaultAudioSink.Builder(context)
+                          .setAudioProcessors(arrayOf<AudioProcessor>(VoiceProcessor()))
+                          .build()
+                  }
+                  val p = ExoPlayer.Builder(this, renderers).build()
+                  if (!safe) p.setVideoEffects(listOf(CleanEffect()))
                   p.addListener(object : Player.Listener {
                       override fun onPlayerError(error: PlaybackException) {
-                          Toast.makeText(this@MainActivity,
-                              "Video chalano gelo na: ${error.errorCodeName}", Toast.LENGTH_LONG).show()
+                          if (!safe) {
+                              safe = true
+                              toast("Filter chara abar chalacchi: ${error.errorCodeName}")
+                              view.post { if (player === p) { stop(); start() } }
+                          } else toast("Video chalano gelo na: ${error.errorCodeName}")
                       }
                   })
                   view.player = p
@@ -117,11 +189,17 @@ jobs:
                   uri?.let { load(it) }
               }
 
-              override fun onStop() {
+              private fun stop() {
                   save()
                   view.player = null
                   player?.release()
                   player = null
+              }
+
+              private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+              override fun onStop() {
+                  stop()
                   super.onStop()
               }
 
@@ -160,8 +238,10 @@ jobs:
                   runCatching {
                       contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                   }
+                  stop()
                   uri = u
-                  load(u)
+                  safe = false
+                  start()
               }
 
               override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -175,10 +255,346 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/clearplay/app/CleanEffect.kt <<'EOF'
+          package com.clearplay.app
+
+          import android.content.Context
+          import android.opengl.GLES20
+          import androidx.media3.common.VideoFrameProcessingException
+          import androidx.media3.common.util.GlProgram
+          import androidx.media3.common.util.GlUtil
+          import androidx.media3.common.util.Size
+          import androidx.media3.effect.BaseGlShaderProgram
+          import androidx.media3.effect.GlEffect
+          import androidx.media3.effect.GlShaderProgram
+
+          class CleanEffect : GlEffect {
+              override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+                  CleanProgram(useHdr)
+
+              companion object {
+                  @Volatile var split = 0f
+                  @Volatile var profile = 0 // 0=Cinema, 1=Crisp, 2=Dark+
+              }
+          }
+
+          private const val VERTEX = """
+          attribute vec4 aFramePosition;
+          varying vec2 vUv;
+          void main() {
+            gl_Position = aFramePosition;
+            vUv = aFramePosition.xy * 0.5 + 0.5;
+          }
+          """
+
+          private const val FRAGMENT = """
+          precision highp float;
+          uniform sampler2D uTex;
+          uniform vec2 uPx;
+          uniform float uSplit;
+          uniform float uDark;
+          uniform float uClarity;
+          uniform float uContrast;
+          uniform float uLiftBoost;
+          varying vec2 vUv;
+
+          vec3 at(float x, float y) { return texture2D(uTex, vUv + vec2(x, y) * uPx).rgb; }
+          float luma709(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+          float side16(float p) { float r = mod(p, 16.0); return r < 0.8 ? -1.0 : (r > 14.8 ? 1.0 : 0.0); }
+          float side8(float p)  { float r = mod(p, 8.0);  return r < 0.6 ? -1.0 : (r > 6.8 ? 1.0 : 0.0); }
+
+          vec3 rgbToYcc(vec3 rgb) {
+            float y = luma709(rgb);
+            return vec3(y, (rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+          }
+          vec3 yccToRgb(vec3 ycc) {
+            float r = ycc.x + 1.5748 * ycc.z;
+            float b = ycc.x + 1.8556 * ycc.y;
+            float g = (ycc.x - 0.2126 * r - 0.0722 * b) / 0.7152;
+            return clamp(vec3(r, g, b), 0.0, 1.0);
+          }
+
+          void main() {
+            vec3 m = at(0.0, 0.0);
+            if (uSplit > 0.02 && uSplit < 0.98 && abs(vUv.x - uSplit) < uPx.x * 1.6) {
+              gl_FragColor = vec4(0.22, 0.74, 0.97, 1.0);
+              return;
+            }
+            if (vUv.x < uSplit) { gl_FragColor = vec4(m, 1.0); return; }
+
+            float y0 = luma709(m);
+            float dark = 1.0 - smoothstep(0.18, 0.35, y0);
+
+            // 1. 2-Ring Strided Bilateral Denoise (1px + 3px) for 4-16px dark blotches
+            vec3 n1 = at( 0.0, -1.0); vec3 s1 = at( 0.0,  1.0);
+            vec3 w1 = at(-1.0,  0.0); vec3 e1 = at( 1.0,  0.0);
+            vec3 n3 = at( 0.0, -3.0); vec3 s3 = at( 0.0,  3.0);
+            vec3 w3 = at(-3.0,  0.0); vec3 e3 = at( 3.0,  0.0);
+
+            float invSig = mix(110.0, 48.0, dark);
+            vec3 sum = m;
+            float wSum = 1.0;
+            float wt;
+            wt = exp(-dot(n1 - m, n1 - m) * invSig); sum += n1 * wt; wSum += wt;
+            wt = exp(-dot(s1 - m, s1 - m) * invSig); sum += s1 * wt; wSum += wt;
+            wt = exp(-dot(w1 - m, w1 - m) * invSig); sum += w1 * wt; wSum += wt;
+            wt = exp(-dot(e1 - m, e1 - m) * invSig); sum += e1 * wt; wSum += wt;
+            float r3Scale = 0.25 + 0.75 * dark;
+            wt = exp(-dot(n3 - m, n3 - m) * invSig) * r3Scale; sum += n3 * wt; wSum += wt;
+            wt = exp(-dot(s3 - m, s3 - m) * invSig) * r3Scale; sum += s3 * wt; wSum += wt;
+            wt = exp(-dot(w3 - m, w3 - m) * invSig) * r3Scale; sum += w3 * wt; wSum += wt;
+            wt = exp(-dot(e3 - m, e3 - m) * invSig) * r3Scale; sum += e3 * wt; wSum += wt;
+            vec3 c = mix(m, sum / wSum, mix(0.22, 0.85, dark));
+
+            // 2. Top-left aligned 16x16 + 8x8 H.264 Deblock
+            float px = floor(vUv.x / uPx.x);
+            float py = floor((1.0 - vUv.y) / uPx.y);
+            float ex = side16(px); float ex8 = side8(px);
+            float ey = side16(py); float ey8 = side8(py);
+            if (ex != 0.0 || ex8 != 0.0) {
+              float dir = ex != 0.0 ? ex : ex8;
+              float bw = ex != 0.0 ? 0.72 : 0.42;
+              vec3 nb = at(dir, 0.0);
+              c = mix(c, (c + nb) * 0.5, bw * (1.0 - smoothstep(0.02, 0.09, distance(m, nb))));
+            }
+            if (ey != 0.0 || ey8 != 0.0) {
+              float dir = ey != 0.0 ? ey : ey8;
+              float bw = ey != 0.0 ? 0.72 : 0.42;
+              vec3 nb = at(0.0, -dir);
+              c = mix(c, (c + nb) * 0.5, bw * (1.0 - smoothstep(0.02, 0.09, distance(m, nb))));
+            }
+
+            // 3. Wide YCbCr Chroma-only Clean (kills green/magenta dark blotches, keeps luma sharp)
+            vec3 ycc = rgbToYcc(c);
+            vec2 avgChroma = (rgbToYcc(n3).yz + rgbToYcc(s3).yz + rgbToYcc(w3).yz + rgbToYcc(e3).yz) * 0.25;
+            ycc.yz = mix(ycc.yz, avgChroma, mix(0.22, 0.75, dark));
+            c = yccToRgb(ycc);
+
+            // 4. Dual-Scale Optical Focus Recovery (3px Local Clarity + Anti-Halo CAS on denoised c)
+            float yC = luma709(c);
+            float yBlur3 = (luma709(n3) + luma709(s3) + luma709(w3) + luma709(e3)) * 0.25;
+            float clarityDelta = clamp(yC - yBlur3, -0.09, 0.09) * uClarity * mix(1.0, 0.30, dark);
+            // Anti-halo CAS fine detail (suppressed on high-contrast subtitle edges & deep shadows)
+            vec3 mn = min(c, min(min(n1, s1), min(w1, e1)));
+            vec3 mx = max(c, max(max(n1, s1), max(w1, e1)));
+            vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0));
+            float casAmt = mix(0.42, 0.16, dark) * (1.0 - 0.35 * uDark);
+            vec3 wtCas = -amp * (0.11 + 0.08 * casAmt);
+            vec3 sharp = clamp((c + (n1 + s1 + w1 + e1) * wtCas) / (1.0 + 4.0 * wtCas), 0.0, 1.0);
+            c = mix(c, sharp, casAmt);
+            c = clamp(c + vec3(clarityDelta), 0.0, 1.0);
+
+            // 5. Rec.709 Luma-Preserving Cinema Tone + Auto Dark Shadow Lift + Safety Highlight Roll-Off
+            float yIn = luma709(c);
+            // Subtle black anchor in bright/normal scenes, OFF in Dark Mode
+            float blk = 0.028 * (1.0 - uDark);
+            float yTone = clamp((yIn - blk) / (1.0 - blk), 0.0, 1.0);
+            // Gentle S-curve contrast
+            float yS = yTone * yTone * (3.0 - 2.0 * yTone);
+            yTone = mix(yTone, yS, clamp((uContrast - 1.0) * 0.85, 0.0, 0.55));
+            // Dark-Mode Shadow Lift (gentle toe lift, no grey washout)
+            float darkAmt = clamp(uDark + uLiftBoost, 0.0, 1.0);
+            float liftMask = smoothstep(0.015, 0.09, yTone) * (1.0 - smoothstep(0.28, 0.55, yTone));
+            yTone = mix(yTone, pow(max(yTone, 0.0001), 0.78), darkAmt * liftMask * 0.65);
+            // Safety highlight roll-off above 0.88
+            if (yTone > 0.88) {
+              float exH = yTone - 0.88;
+              yTone = 0.88 + 0.12 * (exH / (exH + 0.12));
+            }
+            c = clamp(c * (yTone / max(yIn, 0.004)), 0.0, 1.0);
+
+            // Skin-safe mild vibrance + ordered dithering
+            float yF = luma709(c);
+            float maxC = max(c.r, max(c.g, c.b));
+            float minC = min(c.r, min(c.g, c.b));
+            float sat = (maxC - minC) / max(maxC, 0.001);
+            float skin = smoothstep(0.0, 0.20, c.r - c.g) * smoothstep(0.0, 0.15, c.g - c.b);
+            c = clamp(mix(vec3(yF), c, 1.0 + 0.14 * (1.0 - sat * 0.75) * (1.0 - skin * 0.65)), 0.0, 1.0);
+            c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+            gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+          }
+          """
+
+          private class CleanProgram(hdr: Boolean) : BaseGlShaderProgram(hdr, 1) {
+              private val program = try {
+                  GlProgram(VERTEX, FRAGMENT)
+              } catch (e: GlUtil.GlException) {
+                  throw VideoFrameProcessingException.from(e)
+              }
+              private var width = 1
+              private var height = 1
+              private var frames = 0
+              private var target = 0f
+              private var dark = 0f
+              private val pixels = java.nio.ByteBuffer.allocateDirect(16 * 16 * 4)
+
+              override fun configure(inputWidth: Int, inputHeight: Int): Size {
+                  width = inputWidth
+                  height = inputHeight
+                  return Size(inputWidth, inputHeight)
+              }
+
+              override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+                  try {
+                      program.use()
+                      program.setSamplerTexIdUniform("uTex", inputTexId, 0)
+                      program.setFloatsUniform("uPx", floatArrayOf(1f / width, 1f / height))
+                      program.setBufferAttribute(
+                          "aFramePosition",
+                          GlUtil.getNormalizedCoordinateBounds(),
+                          GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+                      )
+                      if (frames++ % 12 == 0) measure()
+                      dark += (target - dark) * 0.08f
+                      val p = CleanEffect.profile
+                      val clarity = floatArrayOf(0.55f, 0.85f, 0.45f)[p]
+                      val contrast = floatArrayOf(1.16f, 1.22f, 1.12f)[p]
+                      val liftBoost = floatArrayOf(0.0f, 0.0f, 0.45f)[p]
+                      program.setFloatUniform("uDark", dark)
+                      program.setFloatUniform("uClarity", clarity)
+                      program.setFloatUniform("uContrast", contrast)
+                      program.setFloatUniform("uLiftBoost", liftBoost)
+                      program.setFloatUniform("uSplit", CleanEffect.split)
+                      program.bindAttributesAndUniforms()
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                      GlUtil.checkGlError()
+                  } catch (e: GlUtil.GlException) {
+                      throw VideoFrameProcessingException.from(e, presentationTimeUs)
+                  }
+              }
+
+              private fun measure() {
+                  program.setFloatUniform("uSplit", 1.1f)
+                  program.bindAttributesAndUniforms()
+                  GLES20.glViewport(0, 0, 16, 16)
+                  GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                  pixels.rewind()
+                  GLES20.glReadPixels(0, 0, 16, 16, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
+                  GLES20.glViewport(0, 0, width, height)
+                  val lumas = ArrayList<Int>(256)
+                  for (i in 0 until 256) {
+                      val r = pixels.get(i * 4).toInt() and 255
+                      val g = pixels.get(i * 4 + 1).toInt() and 255
+                      val b = pixels.get(i * 4 + 2).toInt() and 255
+                      val y = (r * 54 + g * 183 + b * 19) shr 8
+                      if (y > 4) lumas.add(y)
+                  }
+                  if (lumas.size < 40) return
+                  lumas.sort()
+                  val median = lumas[lumas.size / 2]
+                  if (median < 40) target = 1f else if (median > 46) target = 0f
+              }
+
+              override fun release() {
+                  super.release()
+                  try {
+                      program.delete()
+                  } catch (e: GlUtil.GlException) {
+                      throw VideoFrameProcessingException.from(e)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/clearplay/app/VoiceProcessor.kt <<'EOF'
+          package com.clearplay.app
+
+          import androidx.media3.common.C
+          import androidx.media3.common.audio.AudioProcessor
+          import androidx.media3.common.audio.BaseAudioProcessor
+          import java.nio.ByteBuffer
+          import kotlin.math.cos
+          import kotlin.math.pow
+          import kotlin.math.sin
+          import kotlin.math.tanh
+
+          private class Biquad(
+              b0: Float, b1: Float, b2: Float, a0: Float, a1: Float, a2: Float, channels: Int
+          ) {
+              private val n0 = b0 / a0
+              private val n1 = b1 / a0
+              private val n2 = b2 / a0
+              private val d1 = a1 / a0
+              private val d2 = a2 / a0
+              private val z1 = FloatArray(channels)
+              private val z2 = FloatArray(channels)
+
+              fun run(x: Float, c: Int): Float {
+                  val y = n0 * x + z1[c]
+                  z1[c] = n1 * x - d1 * y + z2[c]
+                  z2[c] = n2 * x - d2 * y
+                  return y
+              }
+          }
+
+          class VoiceProcessor : BaseAudioProcessor() {
+              companion object {
+                  @Volatile var on = true
+              }
+
+              private var channels = 2
+              private var filters = emptyList<Biquad>()
+
+              override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+                  if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) return AudioProcessor.AudioFormat.NOT_SET
+                  channels = inputAudioFormat.channelCount
+                  val rate = inputAudioFormat.sampleRate.toFloat()
+                  filters = listOf(
+                      highPass(95f, rate),
+                      peak(300f, -4.5f, rate),
+                      peak(3000f, 3.0f, rate)
+                  )
+                  return inputAudioFormat
+              }
+
+              private fun highPass(hz: Float, rate: Float): Biquad {
+                  val w = 6.2831855f * hz / rate
+                  val k = cos(w)
+                  val alpha = sin(w) / 1.414f
+                  return Biquad((1 + k) / 2, -(1 + k), (1 + k) / 2, 1 + alpha, -2 * k, 1 - alpha, channels)
+              }
+
+              private fun peak(hz: Float, db: Float, rate: Float): Biquad {
+                  val w = 6.2831855f * hz / rate
+                  val k = cos(w)
+                  val alpha = sin(w) / 2f
+                  val a = 10f.pow(db / 40f)
+                  return Biquad(1 + alpha * a, -2 * k, 1 - alpha * a, 1 + alpha / a, -2 * k, 1 - alpha / a, channels)
+              }
+
+              override fun queueInput(inputBuffer: ByteBuffer) {
+                  val out = replaceOutputBuffer(inputBuffer.remaining())
+                  var c = 0
+                  while (inputBuffer.remaining() >= 2) {
+                      val raw = inputBuffer.short
+                      if (!on) {
+                          out.putShort(raw)
+                      } else {
+                          var x = raw / 32768f * 0.85f
+                          for (f in filters) x = f.run(x, c)
+                          val limited = tanh(x * 1.15f).coerceIn(-0.98f, 0.98f)
+                          out.putShort((limited * 32767f).toInt().toShort())
+                      }
+                      c = (c + 1) % channels
+                  }
+                  out.flip()
+              }
+          }
+          EOF
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+
+      - uses: actions/cache@v4
+        with:
+          path: signing.keystore
+          key: clearplay-signing-v1
+
+      - name: Signing key
+        run: |
+          test -f signing.keystore || keytool -genkeypair -keystore signing.keystore -storepass android -keypass android -alias clearplay -keyalg RSA -keysize 2048 -validity 10000 -dname CN=ClearPlay
 
       - uses: gradle/actions/setup-gradle@v5
         with:
