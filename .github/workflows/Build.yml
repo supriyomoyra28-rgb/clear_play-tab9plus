@@ -70,6 +70,15 @@ jobs:
           import android.app.Activity
           import android.content.Context
           import android.content.Intent
+          import android.content.IntentFilter
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.PowerManager
+          import java.io.File
+          import androidx.media3.common.Tracks
+          import androidx.media3.exoplayer.analytics.AnalyticsListener
           import android.net.Uri
           import android.os.Bundle
           import android.view.Gravity
@@ -86,9 +95,9 @@ jobs:
           import androidx.media3.common.Player
           import androidx.media3.common.audio.AudioProcessor
           import androidx.media3.exoplayer.DefaultRenderersFactory
-          import androidx.media3.exoplayer.ExoPlayer
           import androidx.media3.exoplayer.audio.AudioSink
           import androidx.media3.exoplayer.audio.DefaultAudioSink
+          import androidx.media3.exoplayer.ExoPlayer
           import androidx.media3.ui.PlayerView
 
           class MainActivity : Activity() {
@@ -97,54 +106,87 @@ jobs:
               private var uri: Uri? = null
               private var safe = false
               private var mode = 0
-              private var profile = 0
+              private var drops = 0
+              private var slow = false
+              private val handler = Handler(Looper.getMainLooper())
+              private val logFile by lazy { File(filesDir, "clearplay.log") }
+
+              private fun log(text: String) {
+                  if (logFile.length() > 100_000) logFile.delete()
+                  logFile.appendText("${System.currentTimeMillis() / 1000} $text\n")
+              }
+
+              // Every 10 s: switch to Light mode on heat or dropped frames
+              private val monitor = object : Runnable {
+                  override fun run() {
+                      if (drops > 10) slow = true
+                      drops = 0
+                      val power = getSystemService(PowerManager::class.java)
+                      val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                      val temp = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10
+                      val hot = power.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE ||
+                          temp >= (if (CleanEffect.light) 38 else 40)
+                      val light = hot || slow
+                      if (light != CleanEffect.light) {
+                          CleanEffect.light = light
+                          toast(if (!light) "Full filter" else if (hot) "Light mode: tab gorom" else "Light mode: frame drop")
+                          log("light=$light temp=$temp slow=$slow")
+                      }
+                      handler.postDelayed(this, 10_000)
+                  }
+              }
               private val prefs by lazy { getSharedPreferences("resume", MODE_PRIVATE) }
 
               override fun onCreate(state: Bundle?) {
                   super.onCreate(state)
                   window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  val previous = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      log("CRASH " + e.stackTraceToString().take(4000))
+                      previous?.uncaughtException(t, e)
+                  }
+                  if (prefs.getBoolean("filtering", false)) {
+                      val n = prefs.getInt("crashes", 0) + 1
+                      prefs.edit().putInt("crashes", n).putBoolean("filtering", false).apply()
+                      log("last run ended unexpectedly, count=$n")
+                  }
+                  safe = prefs.getInt("crashes", 0) >= 2
                   view = PlayerView(this)
                   view.setShowSubtitleButton(true)
-
                   val open = Button(this)
-                  open.text = "Open"
+                  open.text = "Open video"
                   open.setOnClickListener { pick() }
-
                   val filter = Button(this)
                   filter.text = "Filter: On"
                   filter.setOnClickListener {
                       mode = (mode + 1) % 3
                       CleanEffect.split = floatArrayOf(0f, 0.5f, 1.1f)[mode]
                       filter.text = "Filter: " + arrayOf("On", "Half", "Off")[mode]
-                      refreshPaused()
+                      player?.let { if (!it.isPlaying) it.seekTo(it.currentPosition) }
                   }
-
-                  val profBtn = Button(this)
-                  profBtn.text = "Mode: Cinema"
-                  profBtn.setOnClickListener {
-                      profile = (profile + 1) % 3
-                      CleanEffect.profile = profile
-                      profBtn.text = "Mode: " + arrayOf("Cinema", "Crisp", "Dark+")[profile]
-                      refreshPaused()
-                  }
-
+                  val bar = LinearLayout(this)
+                  bar.addView(open)
+                  bar.addView(filter)
                   val sound = Button(this)
                   sound.text = if (VoiceProcessor.on) "Sound: On" else "Sound: Off"
                   sound.setOnClickListener {
                       VoiceProcessor.on = !VoiceProcessor.on
                       sound.text = if (VoiceProcessor.on) "Sound: On" else "Sound: Off"
                   }
-
-                  val bar = LinearLayout(this)
-                  bar.addView(open)
-                  bar.addView(filter)
-                  bar.addView(profBtn)
                   bar.addView(sound)
-
+                  val report = Button(this)
+                  report.text = "Log"
+                  report.setOnClickListener {
+                      val body = if (logFile.exists()) logFile.readText().takeLast(8000) else "Log khali"
+                      val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                          .putExtra(Intent.EXTRA_TEXT, "${Build.MODEL} API ${Build.VERSION.SDK_INT}\n$body")
+                      startActivity(Intent.createChooser(send, "Log"))
+                  }
+                  bar.addView(report)
                   val root = FrameLayout(this)
                   root.addView(view)
                   val place = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
-                  place.setMargins(36, 36, 0, 0)
+                  place.setMargins(48, 48, 0, 0)
                   root.addView(bar, place)
                   view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener {
                       bar.visibility =
@@ -152,10 +194,6 @@ jobs:
                   })
                   setContentView(root)
                   uri = state?.getString("uri")?.let(Uri::parse)
-              }
-
-              private fun refreshPaused() {
-                  player?.let { if (!it.isPlaying) it.seekTo(it.currentPosition) }
               }
 
               override fun onStart() {
@@ -174,9 +212,29 @@ jobs:
                           .build()
                   }
                   val p = ExoPlayer.Builder(this, renderers).build()
-                  if (!safe) p.setVideoEffects(listOf(CleanEffect()))
+                  if (!safe) {
+                      p.setVideoEffects(listOf(CleanEffect()))
+                      prefs.edit().putBoolean("filtering", true).commit()
+                  } else toast("Safe mode: filter off")
+                  p.addAnalyticsListener(object : AnalyticsListener {
+                      override fun onDroppedVideoFrames(
+                          eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long
+                      ) {
+                          drops += droppedFrames
+                          log("dropped=$droppedFrames in ${elapsedMs}ms")
+                      }
+                  })
                   p.addListener(object : Player.Listener {
+                      override fun onTracksChanged(tracks: Tracks) {
+                          for (g in tracks.groups) for (i in 0 until g.length) {
+                              if (!g.isTrackSelected(i)) continue
+                              val f = g.getTrackFormat(i)
+                              log("track ${f.sampleMimeType} ${f.width}x${f.height} fps=${f.frameRate} ch=${f.channelCount}")
+                          }
+                      }
+
                       override fun onPlayerError(error: PlaybackException) {
+                          log("error ${error.errorCodeName} ${error.cause}")
                           if (!safe) {
                               safe = true
                               toast("Filter chara abar chalacchi: ${error.errorCodeName}")
@@ -187,9 +245,14 @@ jobs:
                   view.player = p
                   player = p
                   uri?.let { load(it) }
+                  drops = 0
+                  handler.postDelayed(monitor, 10_000)
               }
 
               private fun stop() {
+                  handler.removeCallbacks(monitor)
+                  prefs.edit().putBoolean("filtering", false).apply()
+                  if (!safe) prefs.edit().putInt("crashes", 0).apply()
                   save()
                   view.player = null
                   player?.release()
@@ -241,6 +304,9 @@ jobs:
                   stop()
                   uri = u
                   safe = false
+                  slow = false
+                  CleanEffect.light = false
+                  prefs.edit().putInt("crashes", 0).apply()
                   start()
               }
 
@@ -274,7 +340,7 @@ jobs:
 
               companion object {
                   @Volatile var split = 0f
-                  @Volatile var profile = 0 // 0=Cinema, 1=Crisp, 2=Dark+
+                  @Volatile var light = false
               }
           }
 
@@ -293,125 +359,52 @@ jobs:
           uniform vec2 uPx;
           uniform float uSplit;
           uniform float uDark;
-          uniform float uClarity;
-          uniform float uContrast;
-          uniform float uLiftBoost;
+          uniform float uLight;
           varying vec2 vUv;
-
           vec3 at(float x, float y) { return texture2D(uTex, vUv + vec2(x, y) * uPx).rgb; }
-          float luma709(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-          float side16(float p) { float r = mod(p, 16.0); return r < 0.8 ? -1.0 : (r > 14.8 ? 1.0 : 0.0); }
-          float side8(float p)  { float r = mod(p, 8.0);  return r < 0.6 ? -1.0 : (r > 6.8 ? 1.0 : 0.0); }
-
-          vec3 rgbToYcc(vec3 rgb) {
-            float y = luma709(rgb);
-            return vec3(y, (rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
-          }
-          vec3 yccToRgb(vec3 ycc) {
-            float r = ycc.x + 1.5748 * ycc.z;
-            float b = ycc.x + 1.8556 * ycc.y;
-            float g = (ycc.x - 0.2126 * r - 0.0722 * b) / 0.7152;
-            return clamp(vec3(r, g, b), 0.0, 1.0);
-          }
-
+          float side(float p) { float r = mod(p, 8.0); return r < 0.5 ? -1.0 : (r > 6.5 ? 1.0 : 0.0); }
           void main() {
             vec3 m = at(0.0, 0.0);
-            if (uSplit > 0.02 && uSplit < 0.98 && abs(vUv.x - uSplit) < uPx.x * 1.6) {
-              gl_FragColor = vec4(0.22, 0.74, 0.97, 1.0);
-              return;
-            }
             if (vUv.x < uSplit) { gl_FragColor = vec4(m, 1.0); return; }
-
-            float y0 = luma709(m);
-            float dark = 1.0 - smoothstep(0.18, 0.35, y0);
-
-            // 1. 2-Ring Strided Bilateral Denoise (1px + 3px) for 4-16px dark blotches
-            vec3 n1 = at( 0.0, -1.0); vec3 s1 = at( 0.0,  1.0);
-            vec3 w1 = at(-1.0,  0.0); vec3 e1 = at( 1.0,  0.0);
-            vec3 n3 = at( 0.0, -3.0); vec3 s3 = at( 0.0,  3.0);
-            vec3 w3 = at(-3.0,  0.0); vec3 e3 = at( 3.0,  0.0);
-
-            float invSig = mix(110.0, 48.0, dark);
+            float luma = dot(m, vec3(0.2126, 0.7152, 0.0722));
+            float dark = 1.0 - smoothstep(0.18, 0.35, luma);
+            vec3 c = m;
+            vec3 blur = m;
+            if (uLight < 0.5) {
             vec3 sum = m;
-            float wSum = 1.0;
-            float wt;
-            wt = exp(-dot(n1 - m, n1 - m) * invSig); sum += n1 * wt; wSum += wt;
-            wt = exp(-dot(s1 - m, s1 - m) * invSig); sum += s1 * wt; wSum += wt;
-            wt = exp(-dot(w1 - m, w1 - m) * invSig); sum += w1 * wt; wSum += wt;
-            wt = exp(-dot(e1 - m, e1 - m) * invSig); sum += e1 * wt; wSum += wt;
-            float r3Scale = 0.25 + 0.75 * dark;
-            wt = exp(-dot(n3 - m, n3 - m) * invSig) * r3Scale; sum += n3 * wt; wSum += wt;
-            wt = exp(-dot(s3 - m, s3 - m) * invSig) * r3Scale; sum += s3 * wt; wSum += wt;
-            wt = exp(-dot(w3 - m, w3 - m) * invSig) * r3Scale; sum += w3 * wt; wSum += wt;
-            wt = exp(-dot(e3 - m, e3 - m) * invSig) * r3Scale; sum += e3 * wt; wSum += wt;
-            vec3 c = mix(m, sum / wSum, mix(0.22, 0.85, dark));
-
-            // 2. Top-left aligned 16x16 + 8x8 H.264 Deblock
-            float px = floor(vUv.x / uPx.x);
-            float py = floor((1.0 - vUv.y) / uPx.y);
-            float ex = side16(px); float ex8 = side8(px);
-            float ey = side16(py); float ey8 = side8(py);
-            if (ex != 0.0 || ex8 != 0.0) {
-              float dir = ex != 0.0 ? ex : ex8;
-              float bw = ex != 0.0 ? 0.72 : 0.42;
-              vec3 nb = at(dir, 0.0);
-              c = mix(c, (c + nb) * 0.5, bw * (1.0 - smoothstep(0.02, 0.09, distance(m, nb))));
+            blur = vec3(0.0);
+            float weight = 1.0;
+            for (int i = -1; i <= 1; i++) {
+              for (int j = -1; j <= 1; j++) {
+                vec3 n = at(float(i), float(j));
+                blur += n;
+                if (i == 0 && j == 0) continue;
+                float w = exp(-dot(n - m, n - m) * 90.0);
+                sum += n * w;
+                weight += w;
+              }
             }
-            if (ey != 0.0 || ey8 != 0.0) {
-              float dir = ey != 0.0 ? ey : ey8;
-              float bw = ey != 0.0 ? 0.72 : 0.42;
-              vec3 nb = at(0.0, -dir);
-              c = mix(c, (c + nb) * 0.5, bw * (1.0 - smoothstep(0.02, 0.09, distance(m, nb))));
+            blur /= 9.0;
+            c = mix(m, sum / weight, mix(0.3, 0.85, dark));
             }
-
-            // 3. Wide YCbCr Chroma-only Clean (kills green/magenta dark blotches, keeps luma sharp)
-            vec3 ycc = rgbToYcc(c);
-            vec2 avgChroma = (rgbToYcc(n3).yz + rgbToYcc(s3).yz + rgbToYcc(w3).yz + rgbToYcc(e3).yz) * 0.25;
-            ycc.yz = mix(ycc.yz, avgChroma, mix(0.22, 0.75, dark));
-            c = yccToRgb(ycc);
-
-            // 4. Dual-Scale Optical Focus Recovery (3px Local Clarity + Anti-Halo CAS on denoised c)
-            float yC = luma709(c);
-            float yBlur3 = (luma709(n3) + luma709(s3) + luma709(w3) + luma709(e3)) * 0.25;
-            float clarityDelta = clamp(yC - yBlur3, -0.09, 0.09) * uClarity * mix(1.0, 0.30, dark);
-            // Anti-halo CAS fine detail (suppressed on high-contrast subtitle edges & deep shadows)
-            vec3 mn = min(c, min(min(n1, s1), min(w1, e1)));
-            vec3 mx = max(c, max(max(n1, s1), max(w1, e1)));
-            vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0));
-            float casAmt = mix(0.42, 0.16, dark) * (1.0 - 0.35 * uDark);
-            vec3 wtCas = -amp * (0.11 + 0.08 * casAmt);
-            vec3 sharp = clamp((c + (n1 + s1 + w1 + e1) * wtCas) / (1.0 + 4.0 * wtCas), 0.0, 1.0);
-            c = mix(c, sharp, casAmt);
-            c = clamp(c + vec3(clarityDelta), 0.0, 1.0);
-
-            // 5. Rec.709 Luma-Preserving Cinema Tone + Auto Dark Shadow Lift + Safety Highlight Roll-Off
-            float yIn = luma709(c);
-            // Subtle black anchor in bright/normal scenes, OFF in Dark Mode
-            float blk = 0.028 * (1.0 - uDark);
-            float yTone = clamp((yIn - blk) / (1.0 - blk), 0.0, 1.0);
-            // Gentle S-curve contrast
-            float yS = yTone * yTone * (3.0 - 2.0 * yTone);
-            yTone = mix(yTone, yS, clamp((uContrast - 1.0) * 0.85, 0.0, 0.55));
-            // Dark-Mode Shadow Lift (gentle toe lift, no grey washout)
-            float darkAmt = clamp(uDark + uLiftBoost, 0.0, 1.0);
-            float liftMask = smoothstep(0.015, 0.09, yTone) * (1.0 - smoothstep(0.28, 0.55, yTone));
-            yTone = mix(yTone, pow(max(yTone, 0.0001), 0.78), darkAmt * liftMask * 0.65);
-            // Safety highlight roll-off above 0.88
-            if (yTone > 0.88) {
-              float exH = yTone - 0.88;
-              yTone = 0.88 + 0.12 * (exH / (exH + 0.12));
+            // deblock: 8 pixel grid, counted from the top left of the frame
+            float ex = side(floor(vUv.x / uPx.x));
+            float ey = side(floor((1.0 - vUv.y) / uPx.y));
+            if (ex != 0.0) {
+              vec3 n = at(ex, 0.0);
+              c = mix(c, (c + n) * 0.5, 0.7 * (1.0 - smoothstep(0.02, 0.09, distance(m, n))));
             }
-            c = clamp(c * (yTone / max(yIn, 0.004)), 0.0, 1.0);
-
-            // Skin-safe mild vibrance + ordered dithering
-            float yF = luma709(c);
-            float maxC = max(c.r, max(c.g, c.b));
-            float minC = min(c.r, min(c.g, c.b));
-            float sat = (maxC - minC) / max(maxC, 0.001);
-            float skin = smoothstep(0.0, 0.20, c.r - c.g) * smoothstep(0.0, 0.15, c.g - c.b);
-            c = clamp(mix(vec3(yF), c, 1.0 + 0.14 * (1.0 - sat * 0.75) * (1.0 - skin * 0.65)), 0.0, 1.0);
+            if (ey != 0.0) {
+              vec3 n = at(0.0, -ey);
+              c = mix(c, (c + n) * 0.5, 0.7 * (1.0 - smoothstep(0.02, 0.09, distance(m, n))));
+            }
+            c += clamp(m - blur, -0.05, 0.05) * mix(0.8, 0.25, dark);
+            c = clamp(c, 0.0, 1.0);
+            float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            float lift = uDark * smoothstep(0.01, 0.08, l) * (1.0 - smoothstep(0.25, 0.5, l));
+            c = mix(c, pow(c, vec3(0.8)), lift);
             c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
-            gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+            gl_FragColor = vec4(c, 1.0);
           }
           """
 
@@ -446,14 +439,8 @@ jobs:
                       )
                       if (frames++ % 12 == 0) measure()
                       dark += (target - dark) * 0.08f
-                      val p = CleanEffect.profile
-                      val clarity = floatArrayOf(0.55f, 0.85f, 0.45f)[p]
-                      val contrast = floatArrayOf(1.16f, 1.22f, 1.12f)[p]
-                      val liftBoost = floatArrayOf(0.0f, 0.0f, 0.45f)[p]
                       program.setFloatUniform("uDark", dark)
-                      program.setFloatUniform("uClarity", clarity)
-                      program.setFloatUniform("uContrast", contrast)
-                      program.setFloatUniform("uLiftBoost", liftBoost)
+                      program.setFloatUniform("uLight", if (CleanEffect.light) 1f else 0f)
                       program.setFloatUniform("uSplit", CleanEffect.split)
                       program.bindAttributesAndUniforms()
                       GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -463,6 +450,7 @@ jobs:
                   }
               }
 
+              // Draws a tiny unfiltered copy and reads its median brightness
               private fun measure() {
                   program.setFloatUniform("uSplit", 1.1f)
                   program.bindAttributesAndUniforms()
@@ -471,7 +459,7 @@ jobs:
                   pixels.rewind()
                   GLES20.glReadPixels(0, 0, 16, 16, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
                   GLES20.glViewport(0, 0, width, height)
-                  val lumas = ArrayList<Int>(256)
+                  val lumas = ArrayList<Int>()
                   for (i in 0 until 256) {
                       val r = pixels.get(i * 4).toInt() and 255
                       val g = pixels.get(i * 4 + 1).toInt() and 255
@@ -503,8 +491,10 @@ jobs:
           import androidx.media3.common.audio.AudioProcessor
           import androidx.media3.common.audio.BaseAudioProcessor
           import java.nio.ByteBuffer
+          import kotlin.math.abs
           import kotlin.math.cos
           import kotlin.math.pow
+          import kotlin.math.sign
           import kotlin.math.sin
           import kotlin.math.tanh
 
@@ -541,8 +531,8 @@ jobs:
                   val rate = inputAudioFormat.sampleRate.toFloat()
                   filters = listOf(
                       highPass(95f, rate),
-                      peak(300f, -4.5f, rate),
-                      peak(3000f, 3.0f, rate)
+                      peak(300f, -3f, rate),
+                      peak(3000f, 3f, rate)
                   )
                   return inputAudioFormat
               }
@@ -570,10 +560,10 @@ jobs:
                       if (!on) {
                           out.putShort(raw)
                       } else {
-                          var x = raw / 32768f * 0.85f
+                          var x = raw / 32768f * 0.8f
                           for (f in filters) x = f.run(x, c)
-                          val limited = tanh(x * 1.15f).coerceIn(-0.98f, 0.98f)
-                          out.putShort((limited * 32767f).toInt().toShort())
+                          if (abs(x) > 0.9f) x = sign(x) * (0.9f + 0.099f * tanh((abs(x) - 0.9f) / 0.1f))
+                          out.putShort((x * 32767f).toInt().toShort())
                       }
                       c = (c + 1) % channels
                   }
